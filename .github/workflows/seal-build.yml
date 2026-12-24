@@ -1,0 +1,124 @@
+name: seal-build
+
+# Upstream golang.org/x/net has no GitHub Actions CI (it is tested on Go's LUCI
+# builders with `go test ./...` against the supported Go releases). This
+# workflow reproduces that: build + full test suite, and packs the module zip
+# exactly as proxy.golang.org serves it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+jobs:
+  build-test:
+    name: go ${{ matrix.go }} / ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # go.mod declares `go 1.24.0`; at release time (2025-10) the supported
+        # Go releases were 1.24 and 1.25, which LUCI tests x/net against.
+        go: ["1.24.x", "1.25.x"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Go environment
+        shell: bash
+        run: go version && go env
+
+      - name: Pack module zip
+        if: matrix.go == '1.24.x'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pack from a copy of the tree with this (Seal-authored) workflow
+          # removed: upstream ships no .github directory in the module zip.
+          src="$RUNNER_TEMP/modsrc"
+          rm -rf "$src" && mkdir -p "$src"
+          git ls-files -z | xargs -0 -I{} cp --parents {} "$src"/
+          rm -rf "$src/.github"
+          helper="$RUNNER_TEMP/modzip"
+          mkdir -p "$helper"
+          cat > "$helper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$helper"
+          go mod init example.com/modzip
+          go get golang.org/x/mod/module golang.org/x/mod/zip
+          mkdir -p "$RUNNER_TEMP/build_output"
+          go run . golang.org/x/net v0.45.0 "$src" "$RUNNER_TEMP/build_output/v0.45.0.zip"
+          unzip -l "$RUNNER_TEMP/build_output/v0.45.0.zip" | tail -3
+
+      - name: Upload module zip
+        if: matrix.go == '1.24.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: golang.org-x-net-v0.45.0
+          path: ${{ runner.temp }}/build_output/v0.45.0.zip
+          if-no-files-found: error
+
+      - name: Build
+        shell: bash
+        run: go build ./...
+
+      - name: Test
+        shell: bash
+        env:
+          FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          if [ -n "$FILTER" ]; then
+            go test -count=1 -v -run "^($(echo "$FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            for t in $FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+            echo "SCOPED TEST SUMMARY: $(grep -cE '^\s*--- PASS' "$RUNNER_TEMP/scoped.log") passed, $(grep -cE '^\s*--- FAIL' "$RUNNER_TEMP/scoped.log") failed"
+          else
+            go test -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/full.log"
+            echo
+            echo "==== SKIPPED TESTS (name: reason) ===="
+            # go test -v prints the t.Skip reason ("    file_test.go:N: msg") between
+            # '=== RUN X' and '--- SKIP: X'; collect those lines per test.
+            awk '
+              /^=== (RUN|CONT|PAUSE|NAME)/ { cur = $3; next }
+              /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: / { m = $0; sub(/^[[:space:]]+/, "", m); msg[cur] = (msg[cur] == "" ? m : msg[cur] " | " m); next }
+              /^[[:space:]]*--- SKIP:/ { print "SKIP " $3 ": " (msg[$3] == "" ? "(no message)" : msg[$3]); delete msg[$3]; next }
+            ' "$RUNNER_TEMP/full.log" | sort | uniq
+            echo
+            echo "==== PACKAGE RESULTS ===="
+            echo "packages ok: $(grep -cE '^ok[[:space:]]' "$RUNNER_TEMP/full.log"), packages FAIL: $(grep -cE '^FAIL[[:space:]]' "$RUNNER_TEMP/full.log"), packages without tests: $(grep -cE '^\?[[:space:]]' "$RUNNER_TEMP/full.log")"
+            echo
+            echo "TEST SUMMARY: $(grep -cE '^--- PASS' "$RUNNER_TEMP/full.log") top-level tests passed ($(grep -cE '^\s*--- PASS' "$RUNNER_TEMP/full.log") incl. subtests), $(grep -cE '^\s*--- FAIL' "$RUNNER_TEMP/full.log") failed, $(grep -cE '^\s*--- SKIP' "$RUNNER_TEMP/full.log") skipped (incl. subtests)"
+          fi
